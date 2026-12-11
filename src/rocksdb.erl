@@ -78,6 +78,7 @@
   get_entity/3, get_entity/4,
   delete_range/4, delete_range/5,
   compact_range/4, compact_range/5,
+  delete_files_in_range/4, delete_files_in_range/5,
   iterator/2, iterator/3,
   iterators/3,
   coalescing_iterator/3,
@@ -600,6 +601,13 @@
                           {ignore_missing_column_families, boolean()} |
                           {no_slowdown, boolean()} |
                           {low_pri, boolean()}].
+
+-type delete_range_options() :: [{sync, boolean()} |
+                                 {disable_wal, boolean()} |
+                                 {ignore_missing_column_families, boolean()} |
+                                 {no_slowdown, boolean()} |
+                                 {low_pri, boolean()} |
+                                 {skip_concurrency_control, boolean()}].
 
 -type write_actions() :: [{put, Key::binary(), Value::binary()} |
                           {put, ColumnFamilyHandle::cf_handle(), Key::binary(), Value::binary()} |
@@ -1266,11 +1274,22 @@ get_approximate_memtable_stats(_DBHandle, _CFHandle, _StartKey, _LimitKey) ->
 %%
 %% Consider setting ReadOptions::ignore_range_deletions = true to speed
 %% up reads for key(s) that are known to be unaffected by range deletions.
+%%
+%% Transaction DBs reject a range deletion with `not_supported' because it
+%% can't be checked for conflicts with running transactions. Pass
+%% `{skip_concurrency_control, true}' to delete the range anyway, bypassing the
+%% conflict checks: a transaction that read a key of the range before the call
+%% can still commit a write to it, so the key comes back. Only use it on ranges
+%% that no transaction writes, e.g. old immutable data. On a pessimistic
+%% transaction DB this goes through `TransactionDB::Write' with
+%% `skip_concurrency_control'; on an optimistic one through the base DB. The
+%% option is ignored on plain DBs. Range deletions sent in a batch through
+%% `write/3' are still rejected on optimistic transaction DBs.
 -spec delete_range(DBHandle, BeginKey, EndKey, WriteOpts) -> Res when
   DBHandle::db_handle(),
   BeginKey::binary(),
   EndKey::binary(),
-  WriteOpts::write_options(),
+  WriteOpts::delete_range_options(),
   Res :: ok | {error, any()}.
 delete_range(_DbHandle, _Start, _End, _WriteOpts) ->
   ?nif_stub.
@@ -1282,7 +1301,7 @@ delete_range(_DbHandle, _Start, _End, _WriteOpts) ->
   CFHandle::cf_handle(),
   BeginKey::binary(),
   EndKey::binary(),
-  WriteOpts::write_options(),
+  WriteOpts::delete_range_options(),
   Res :: ok | {error, any()}.
 delete_range(_DbHandle, _CFHandle, _Start, _End, _WriteOpts) ->
   ?nif_stub.
@@ -1323,6 +1342,45 @@ compact_range(_DbHandle, _Start, _End, _CompactRangeOpts) ->
   CompactRangeOpts::compact_range_options(),
   Res :: ok | {error, any()}.
 compact_range(_DbHandle, _CFHandle, _Start, _End, _CompactRangeOpts) ->
+  ?nif_stub.
+
+%% @doc Delete, without rewriting anything, every SST file whose whole key range
+%% lies in ["BeginKey", "EndKey"] (or ["BeginKey", "EndKey") when IncludeEnd is
+%% false). Only files on levels L1 and below are dropped; L0 files, the
+%% memtable and files that a compaction is working on stay untouched, so keys
+%% in the range may survive the call. The space of a dropped file is reclaimed
+%% once no iterator or other reader still pins it, and later still when an
+%% `sst_file_manager' rate-limits deletions.
+%%
+%% A dropped file can hide older versions or tombstones that live in files
+%% partly outside the range, so a key overwritten or deleted inside the range
+%% may reappear. Follow it with `delete_range/5' over the same range when the
+%% range must read as empty; with IncludeEnd set to true that range must
+%% also cover "EndKey" itself, as `delete_range/5' excludes its end key.
+%% Snapshots taken before the call may no longer see the dropped data.
+%%
+%% Returns `{error, _}' on a DB opened read-only.
+%%
+%% "BeginKey == undefined" is treated as a key before all keys in the
+%% database, "EndKey == undefined" as a key after all keys.
+-spec delete_files_in_range(DBHandle, BeginKey, EndKey, IncludeEnd) -> Res when
+  DBHandle::db_handle(),
+  BeginKey::binary() | undefined,
+  EndKey::binary() | undefined,
+  IncludeEnd::boolean(),
+  Res :: ok | {error, any()}.
+delete_files_in_range(_DbHandle, _Start, _End, _IncludeEnd) ->
+  ?nif_stub.
+
+%% @doc like `delete_files_in_range/4' but for a column family
+-spec delete_files_in_range(DBHandle, CFHandle, BeginKey, EndKey, IncludeEnd) -> Res when
+  DBHandle::db_handle(),
+  CFHandle::cf_handle(),
+  BeginKey::binary() | undefined,
+  EndKey::binary() | undefined,
+  IncludeEnd::boolean(),
+  Res :: ok | {error, any()}.
+delete_files_in_range(_DbHandle, _CFHandle, _Start, _End, _IncludeEnd) ->
   ?nif_stub.
 
 %% @doc Return a iterator over the contents of the database.

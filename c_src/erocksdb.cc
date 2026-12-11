@@ -78,6 +78,8 @@ static ErlNifFunc nif_funcs[] =
 
         {"compact_range", 4, erocksdb::CompactRange, ERL_NIF_DIRTY_JOB_IO_BOUND},
         {"compact_range", 5, erocksdb::CompactRange, ERL_NIF_DIRTY_JOB_IO_BOUND},
+        {"delete_files_in_range", 4, erocksdb::DeleteFilesInRange, ERL_NIF_DIRTY_JOB_IO_BOUND},
+        {"delete_files_in_range", 5, erocksdb::DeleteFilesInRange, ERL_NIF_DIRTY_JOB_IO_BOUND},
 
         // column families
         {"list_column_families", 2, erocksdb::ListColumnFamilies, ERL_NIF_DIRTY_JOB_IO_BOUND},
@@ -485,6 +487,7 @@ ERL_NIF_TERM ATOM_DISABLE_WAL;
 ERL_NIF_TERM ATOM_IGNORE_MISSING_COLUMN_FAMILIES;
 ERL_NIF_TERM ATOM_NO_SLOWDOWN;
 ERL_NIF_TERM ATOM_LOW_PRI;
+ERL_NIF_TERM ATOM_SKIP_CONCURRENCY_CONTROL;
 
 // Related to Write Actions
 ERL_NIF_TERM ATOM_CLEAR;
@@ -1137,6 +1140,7 @@ try
   ATOM(erocksdb::ATOM_IGNORE_MISSING_COLUMN_FAMILIES, "ignore_missing_column_families");
   ATOM(erocksdb::ATOM_NO_SLOWDOWN, "no_slowdown");
   ATOM(erocksdb::ATOM_LOW_PRI, "low_pri");
+  ATOM(erocksdb::ATOM_SKIP_CONCURRENCY_CONTROL, "skip_concurrency_control");
 
   // Related to Write Options
   ATOM(erocksdb::ATOM_CLEAR, "clear");

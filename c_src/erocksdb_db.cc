@@ -1094,6 +1094,19 @@ ERL_NIF_TERM parse_read_option(ErlNifEnv* env, ERL_NIF_TERM item, rocksdb::ReadO
     return erocksdb::ATOM_OK;
 }
 
+static bool has_true_option(ErlNifEnv* env, ERL_NIF_TERM options, ERL_NIF_TERM name)
+{
+    ERL_NIF_TERM head, tail = options;
+    int arity;
+    const ERL_NIF_TERM* option;
+    while (enif_get_list_cell(env, tail, &head, &tail))
+    {
+        if (enif_get_tuple(env, head, &arity, &option) && 2 == arity && option[0] == name)
+            return option[1] == erocksdb::ATOM_TRUE;
+    }
+    return false;
+}
+
 ERL_NIF_TERM parse_write_option(ErlNifEnv* env, ERL_NIF_TERM item, rocksdb::WriteOptions& opts)
 {
     int arity;
@@ -1257,7 +1270,7 @@ Open(
         return error_tuple(env, ATOM_ERROR_DB_OPEN, status);
 
     db = db_uptr.release();
-    db_ptr = DbObject::CreateDbObject(std::move(db));
+    db_ptr = DbObject::CreateDbObject(std::move(db), false, false, read_only);
     ERL_NIF_TERM result = enif_make_resource(env, db_ptr);
     enif_release_resource(db_ptr);
     return enif_make_tuple2(env, ATOM_OK, result);
@@ -1330,7 +1343,7 @@ OpenWithCf(
         return error_tuple(env, ATOM_ERROR_DB_OPEN, status);
 
     db = db_uptr.release();
-    db_ptr = DbObject::CreateDbObject(std::move(db));
+    db_ptr = DbObject::CreateDbObject(std::move(db), false, false, read_only);
 
     ERL_NIF_TERM result = enif_make_resource(env, db_ptr);
 
@@ -1422,7 +1435,7 @@ OpenWithTTL(
     if(!status.ok())
         return error_tuple(env, ATOM_ERROR_DB_OPEN, status);
 
-    db_ptr = DbObject::CreateDbObject(std::move(db), false, true);  // IsPessimistic=false, IsTTL=true
+    db_ptr = DbObject::CreateDbObject(std::move(db), false, true, read_only);
     ERL_NIF_TERM result = enif_make_resource(env, db_ptr);
     enif_release_resource(db_ptr);
     return enif_make_tuple2(env, ATOM_OK, result);
@@ -2048,13 +2061,28 @@ DeleteRange(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     if (!binary_to_slice(env, argv[i + 1], &end))
         return enif_make_badarg(env);
 
-    // parse read_options
-    rocksdb::WriteOptions *opts = new rocksdb::WriteOptions;
-    fold(env, argv[i + 2], parse_write_option, *opts);
+    rocksdb::WriteOptions opts;
+    fold(env, argv[i + 2], parse_write_option, opts);
+    bool skip_concurrency_control = has_true_option(env, argv[i + 2], erocksdb::ATOM_SKIP_CONCURRENCY_CONTROL);
 
-    status = db_ptr->m_Db->DeleteRange(*opts, column_family, begin, end);
-    delete opts;
-    opts = NULL;
+    if (skip_concurrency_control && db_ptr->m_IsPessimistic)
+    {
+        rocksdb::WriteBatch batch;
+        status = batch.DeleteRange(column_family, begin, end);
+        if (status.ok())
+        {
+            rocksdb::TransactionDBWriteOptimizations optimizations;
+            optimizations.skip_concurrency_control = true;
+            optimizations.skip_duplicate_key_check = true;
+            status = static_cast<rocksdb::TransactionDB*>(db_ptr->m_Db)->Write(opts, optimizations, &batch);
+        }
+    }
+    else
+    {
+        status = db_ptr->m_Db->DeleteRange(opts, column_family, begin, end);
+        if (skip_concurrency_control && status.IsNotSupported() && db_ptr->m_Db->GetRootDB() != db_ptr->m_Db)
+            status = db_ptr->m_Db->GetRootDB()->DeleteRange(opts, column_family, begin, end);
+    }
     if (!status.ok())
         return error_tuple(env, erocksdb::ATOM_ERROR, status);
 
@@ -2075,7 +2103,7 @@ GetApproximateSizes(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     if (!enif_get_db(env, argv[0], &db_ptr))
         return enif_make_badarg(env);
 
-    if (argc == 5)
+    if (argc == 4)
     {
         if (!enif_get_cf(env, argv[1], &cf_ptr))
             return enif_make_badarg(env);
@@ -2209,18 +2237,20 @@ CompactRange(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         column_family = db_ptr->m_Db->DefaultColumnFamily();
     }
 
+    rocksdb::Slice *begin_ptr = &begin;
     if (argv[i] == erocksdb::ATOM_UNDEFINED)
     {
-        begin = nullptr;
+        begin_ptr = nullptr;
     }
     else if (!binary_to_slice(env, argv[i], &begin))
     {
         return enif_make_badarg(env);
     }
 
+    rocksdb::Slice *end_ptr = &end;
     if (argv[i + 1] == erocksdb::ATOM_UNDEFINED)
     {
-        end = nullptr;
+        end_ptr = nullptr;
     }
     else if (!binary_to_slice(env, argv[i + 1], &end))
     {
@@ -2231,7 +2261,67 @@ CompactRange(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     rocksdb::CompactRangeOptions opts;
     fold(env, argv[i + 2], parse_compact_range_option, opts);
 
-    status = db_ptr->m_Db->CompactRange(opts, column_family, &begin, &end);
+    status = db_ptr->m_Db->CompactRange(opts, column_family, begin_ptr, end_ptr);
+    if (!status.ok())
+        return error_tuple(env, ATOM_ERROR, status);
+
+    return erocksdb::ATOM_OK;
+}
+
+ERL_NIF_TERM
+DeleteFilesInRange(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
+{
+    ReferencePtr<DbObject> db_ptr;
+    ReferencePtr<ColumnFamilyObject> cf_ptr;
+    rocksdb::ColumnFamilyHandle *column_family;
+    rocksdb::Slice begin;
+    rocksdb::Slice end;
+    int i = 1;
+
+    if (!enif_get_db(env, argv[0], &db_ptr))
+        return enif_make_badarg(env);
+
+    if (argc == 5)
+    {
+        if (!enif_get_cf(env, argv[1], &cf_ptr))
+            return enif_make_badarg(env);
+        if (cf_ptr->m_DbPtr.get() != db_ptr.get())
+            return enif_make_badarg(env);
+        column_family = cf_ptr->m_ColumnFamily;
+        i = 2;
+    }
+    else
+    {
+        column_family = db_ptr->m_Db->DefaultColumnFamily();
+    }
+
+    rocksdb::Slice *begin_ptr = &begin;
+    if (argv[i] == erocksdb::ATOM_UNDEFINED)
+        begin_ptr = nullptr;
+    else if (!binary_to_slice(env, argv[i], &begin))
+        return enif_make_badarg(env);
+
+    rocksdb::Slice *end_ptr = &end;
+    if (argv[i + 1] == erocksdb::ATOM_UNDEFINED)
+        end_ptr = nullptr;
+    else if (!binary_to_slice(env, argv[i + 1], &end))
+        return enif_make_badarg(env);
+
+    bool include_end;
+    if (argv[i + 2] == erocksdb::ATOM_TRUE)
+        include_end = true;
+    else if (argv[i + 2] == erocksdb::ATOM_FALSE)
+        include_end = false;
+    else
+        return enif_make_badarg(env);
+
+    if (db_ptr->m_IsReadOnly)
+    {
+        rocksdb::Status read_only = rocksdb::Status::NotSupported("delete_files_in_range on a read-only db");
+        return error_tuple(env, ATOM_ERROR, read_only);
+    }
+
+    rocksdb::Status status = rocksdb::DeleteFilesInRange(db_ptr->m_Db, column_family, begin_ptr, end_ptr, include_end);
     if (!status.ok())
         return error_tuple(env, ATOM_ERROR, status);
 
@@ -3194,7 +3284,7 @@ OpenWithTTLCf(
     if (!status.ok())
         return error_tuple(env, ATOM_ERROR_DB_OPEN, status);
 
-    db_ptr = DbObject::CreateDbObject(db, false, true);  // IsPessimistic=false, IsTTL=true
+    db_ptr = DbObject::CreateDbObject(db, false, true, read_only);
 
     // Create column family handles list
     ERL_NIF_TERM cf_list = enif_make_list(env, 0);
